@@ -305,18 +305,18 @@ class ArangoDBService:
         FILTER doc._from IN @deprecated_key_ids AND doc._is_latest == TRUE
         RETURN doc._id
         """
-        items_to_deprecate_full: set[str] = {*deprecated_key_ids}
-
-        while deprecated_key_ids:
-            deprecated_key_ids = self.execute_raw_query(
-                query,
-                bind_vars={
-                    "@collection": edge_collection,
-                    "deprecated_key_ids": deprecated_key_ids,
-                },
-            )
-            items_to_deprecate_full.update(deprecated_key_ids)
-        return [self.split_collection_key(_id)[1] for _id in items_to_deprecate_full]
+        visited = set(deprecated_key_ids)
+        frontier = visited.copy()
+        while frontier:
+            next_frontier = set()
+            for chunk in utils.chunked(list(frontier), 5000):
+                next_frontier.update(self.execute_raw_query(
+                    query,
+                    bind_vars={"@collection": edge_collection, "deprecated_key_ids": chunk},
+                ))
+            frontier = next_frontier - visited
+            visited.update(frontier)
+        return [self.split_collection_key(document_id)[1] for document_id in visited]
 
     @staticmethod
     def split_collection_key(collection_key):
