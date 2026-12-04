@@ -3,12 +3,19 @@ run-name: Creating release
 
 on:
   workflow_dispatch:
+    inputs:
+      existing_tag:
+        description: Published GitHub release to retry on PyPI
+        required: false
   push:
     branches:
       - 'main'
+    paths:
+      - pyproject.toml
 
 jobs:
   create-release:
+    if: inputs.existing_tag == ''
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -69,3 +76,40 @@ jobs:
       - name: Publish package distributions to PyPI
         if: github.ref_name == 'main'
         uses: pypa/gh-action-pypi-publish@release/v1
+
+  retry-pypi:
+    if: github.ref == 'refs/heads/main' && inputs.existing_tag != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Verify and download the original release assets
+        env:
+          RELEASE_TAG: ${{ inputs.existing_tag }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          [[ "$RELEASE_TAG" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          tag_commit=$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")
+          git merge-base --is-ancestor "$tag_commit" HEAD
+          version=$(git show "$tag_commit:pyproject.toml" | python3 -c 'import sys, tomllib; print(tomllib.loads(sys.stdin.read())["project"]["version"])')
+          test "$version" = "$RELEASE_TAG"
+          mkdir dist
+          wheel="stix2arango-$RELEASE_TAG-py3-none-any.whl"
+          source="stix2arango-$RELEASE_TAG.tar.gz"
+          gh release download "$RELEASE_TAG" --pattern "$wheel" --pattern "$source" --dir dist
+          for asset in "$wheel" "$source"; do
+            digest=$(gh release view "$RELEASE_TAG" --json assets --jq ".assets[] | select(.name == \"$asset\") | .digest")
+            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+            printf '%s  %s\n' "${digest#sha256:}" "dist/$asset" | sha256sum -c -
+          done
+
+      - name: Publish the original distributions to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          skip-existing: true
