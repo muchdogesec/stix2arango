@@ -1,3 +1,4 @@
+from contextlib import contextmanager, nullcontext
 from datetime import datetime
 import os
 import json
@@ -103,6 +104,7 @@ class Stix2Arango:
             include_embedded_relationships_attributes
         )
         self.object_key_mapping = {}
+        self._atomic_upload = False
         if create_collection:
             self.create_s2a_indexes()
             if not skip_default_indexes:
@@ -474,6 +476,13 @@ class Stix2Arango:
             object_list.append(obj)
         return object_list
 
+    def _upload_transaction(self):
+        if self._atomic_upload:
+            return nullcontext()
+        return self.arango.transactional(
+            exclusive=[self.core_collection_edge, self.core_collection_vertex]
+        )
+
     def process_bundle_into_graph(
         self, objects_in, notes=None, is_default_objects=False
     ):
@@ -500,9 +509,7 @@ class Stix2Arango:
         module_logger.info(
             f"Inserting objects into database. Total objects: {len(objects)}"
         )
-        with self.arango.transactional(
-            exclusive=[self.core_collection_edge, self.core_collection_vertex]
-        ):
+        with self._upload_transaction():
             inserted_object_ids, existing_objects = (
                 self.arango.insert_several_objects_chunked(
                     objects, self.core_collection_vertex
@@ -567,9 +574,7 @@ class Stix2Arango:
         module_logger.info(
             f"Inserting relationship into database. Total objects: {len(objects)}"
         )
-        with self.arango.transactional(
-            exclusive=[self.core_collection_edge, self.core_collection_vertex]
-        ):
+        with self._upload_transaction():
             inserted_object_ids, existing_objects = (
                 self.arango.insert_relationships_chunked(
                     objects, self.object_key_mapping, self.core_collection_edge
@@ -627,9 +632,7 @@ class Stix2Arango:
         inserted_object_ids = []
         existing_objects = {}
         for chunk in utils.chunked(objects, 20_000):
-            with self.arango.transactional(
-                exclusive=[self.core_collection_edge, self.core_collection_vertex]
-            ):
+            with self._upload_transaction():
                 inserted, existing = self.arango.insert_relationships_chunked(
                     chunk, self.object_key_mapping, self.core_collection_edge
                 )
@@ -653,7 +656,12 @@ class Stix2Arango:
             is_default_objects=True,
         )
 
-    def run(self, data=None):
+    def run(self, data=None, *, before_upload=None):
+        """Import a bundle, optionally replacing graph data in the same transaction.
+
+        The callback receives the transaction-bound ArangoDBService. It must
+        write only to the current importer vertex and edge collections.
+        """
         if not data and not self.file:
             raise Exception("file or data must be passed")
 
@@ -664,14 +672,15 @@ class Stix2Arango:
                 bundle_loader = BundleLoader(
                     self.file, db_path=f"db_loader_tempfiles/mydb_{time.time()}.sqlite"
                 )
-                for chunk in bundle_loader.chunks:
-                    self.run_with_bundle(
-                        {
-                            "type": "bundle",
-                            "objects": chunk,
-                            "id": bundle_loader.bundle_id,
-                        }
-                    )
+                with self._replacement_transaction(before_upload):
+                    for chunk in bundle_loader.chunks:
+                        self.run_with_bundle(
+                            {
+                                "type": "bundle",
+                                "objects": chunk,
+                                "id": bundle_loader.bundle_id,
+                            }
+                        )
                 return
             else:
                 module_logger.info("using regular file mode")
@@ -687,14 +696,34 @@ class Stix2Arango:
                 except Exception as e:
                     raise Exception("Invalid File structure")
 
-        self.run_with_bundle(data)
+        if before_upload is None:
+            self.run_with_bundle(data)
+        else:
+            self.run_with_bundle(data, before_upload=before_upload)
 
-    def run_with_bundle(self, bundle_dict):
+    def run_with_bundle(self, bundle_dict, *, before_upload=None):
         if bundle_dict.get("type", None) != "bundle":
             raise Exception("Provided file is not a STIX bundle. Aborted")
 
         all_objects = bundle_dict["objects"]
+        with self._replacement_transaction(before_upload):
+            self._upload_bundle_objects(all_objects)
 
+    @contextmanager
+    def _replacement_transaction(self, before_upload):
+        if before_upload is None:
+            yield
+            return
+
+        with self._upload_transaction():
+            self._atomic_upload = True
+            try:
+                before_upload(self.arango)
+                yield
+            finally:
+                self._atomic_upload = False
+
+    def _upload_bundle_objects(self, all_objects):
         module_logger.info(
             f"Loading default objects from url and store into {self.core_collection_vertex}"
         )
@@ -722,9 +751,7 @@ class Stix2Arango:
                 all_objects, inserted_object_ids + inserted_relationship_ids
             )
 
-        with self.arango.transactional(
-            exclusive=[self.core_collection_edge, self.core_collection_vertex]
-        ):
+        with self._upload_transaction():
             self.arango.deprecate_relationships(
                 deprecated_key_ids1, self.core_collection_edge
             )

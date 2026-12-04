@@ -1,5 +1,6 @@
 import json
 import os
+import uuid
 from pathlib import Path
 from unittest.mock import MagicMock, patch, call
 
@@ -107,3 +108,48 @@ def test_alter_functions():
     s2a.run(data=bundle)
     fn1.assert_has_calls([call(x) for x in bundle["objects"]], any_order=True)
     fn2.assert_has_calls([call(x) for x in bundle["objects"]], any_order=True)
+
+
+@pytest.mark.parametrize("streamed", [False, True])
+def test_atomic_replacement_rolls_back_prior_graph_on_upload_failure(streamed):
+    importer = Stix2Arango(
+        file="unused.json" if streamed else "",
+        database="s2a_tests",
+        collection=f"atomic_replacement_{uuid.uuid4().hex}",
+        is_large_file=streamed,
+    )
+    vertices = importer.arango.db.collection(importer.core_collection_vertex)
+    original = {"_key": "old-report", "type": "report", "id": "report--old"}
+    vertices.insert(original)
+
+    def remove_existing(service):
+        service.db.collection(importer.core_collection_vertex).delete(original["_key"])
+
+    def run_replacement():
+        objects = [{"type": "report", "id": "report--new"}]
+        if streamed:
+            with patch("stix2arango.stix2arango.stix2arango.BundleLoader") as loader:
+                loader.return_value.chunks = [objects, []]
+                loader.return_value.bundle_id = "test-bundle"
+                importer.run(before_upload=remove_existing)
+        else:
+            importer.run(data={"type": "bundle", "objects": objects}, before_upload=remove_existing)
+
+    def new_report_keys():
+        return importer.arango.execute_raw_query(
+            "FOR d IN @@vertices FILTER d.id == 'report--new' RETURN d._key",
+            bind_vars={"@vertices": importer.core_collection_vertex},
+        )
+
+    failure = RuntimeError("upload interrupted")
+    outcomes = [([], []), failure] if streamed else [failure]
+    with patch.object(importer, "map_relationships", side_effect=outcomes):
+        with pytest.raises(RuntimeError, match="upload interrupted"):
+            run_replacement()
+
+    assert vertices.has(original["_key"])
+    assert not new_report_keys()
+
+    run_replacement()
+    assert not vertices.has(original["_key"])
+    assert len(new_report_keys()) == 1
