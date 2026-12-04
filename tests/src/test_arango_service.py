@@ -124,6 +124,40 @@ def test_get_relationships_to_deprecate(service):
     assert 'r1' not in keys, "should not include _to in deprecation"
 
 
+def test_relationship_deprecation_visits_cyclic_references_once(service):
+    collection = service.db.create_collection("test_deprecation_cycle", edge=True)
+    collection.add_index({
+        "type": "persistent",
+        "name": "s2a_search_edge",
+        "sparse": True,
+        "fields": ["_from", "_is_latest"],
+        "storedValues": ["_id"],
+    })
+    first, second = f"{collection.name}/first", f"{collection.name}/second"
+    collection.insert_many([
+        {"_key": "first", "_from": second, "_to": "vertices/shared", "_is_latest": True},
+        {"_key": "second", "_from": first, "_to": "vertices/shared", "_is_latest": True},
+        {"_key": "already-deprecated", "_from": first, "_to": "vertices/shared", "_is_latest": False},
+        {"_key": "incoming", "_from": "vertices/shared", "_to": first, "_is_latest": True},
+    ], raise_on_document_error=True)
+
+    execute = service.execute_raw_query
+    expanded = set()
+
+    def query_once(query, *, bind_vars):
+        ids = set(bind_vars["deprecated_key_ids"])
+        assert not (ids & expanded)
+        expanded.update(ids)
+        return execute(query, bind_vars=bind_vars)
+
+    with patch.object(service, "execute_raw_query", side_effect=query_once):
+        with service.transactional(exclusive=[collection.name]):
+            result = service.get_relationships_to_deprecate([first, first], collection.name)
+
+    assert set(result) == {"first", "second"}
+    assert expanded == {first, second}
+
+
 @pytest.fixture(scope='module')
 def versionless_service():
     db_name = 'test_versionless_service_database'
