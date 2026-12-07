@@ -24,14 +24,17 @@ VERSION_LOOKUP_COVERING_INDEX = "s2a_search_cover_taxii"
 
 
 def ensure_version_lookup_index(collection: StandardCollection):
-    return collection.add_index({
+    index = collection.add_index({
         "type": "persistent",
         "name": VERSION_LOOKUP_COVERING_INDEX,
-        "fields": ["id"],
-        "storedValues": ["_record_modified", "_key", "_id", "modified", "_is_latest", "_taxii"],
+        "fields": ["id", "_record_modified"],
+        "storedValues": ["_key", "_id", "modified", "_is_latest", "_taxii"],
         "sparse": False,
         "inBackground": True,
     })
+    if index["name"] != VERSION_LOOKUP_COVERING_INDEX:
+        raise ValueError("The covering STIX version lookup index was not created")
+    return index
 
 
 class ArangoDBService:

@@ -102,6 +102,7 @@ def test_update_is_latest_several(service, covering_index):
     service.db.collection(col_name).insert_many(objs)
     
     if covering_index:
+        col.add_index({"type": "persistent", "name": "by_stix_id", "fields": ["id"]})
         index = ensure_version_lookup_index(col)
         assert index["name"] == VERSION_LOOKUP_COVERING_INDEX
         assert ensure_version_lookup_index(col)["id"] == index["id"]
