@@ -57,6 +57,7 @@ class Stix2Arango:
         skip_default_indexes=False,
         create_taxii_views=True,
         versioning_mode='default',
+        require_resolved_embedded_references=False,
         **kwargs,
     ):
         """
@@ -97,6 +98,7 @@ class Stix2Arango:
             for link in config.MARKING_DEFINITION_REFS + config.IDENTITY_REFS
         ]
         self.bundle_id = bundle_id
+        self.require_resolved_embedded_references = require_resolved_embedded_references
         self.ignore_embedded_relationships = ignore_embedded_relationships
         self.ignore_embedded_relationships_smo = ignore_embedded_relationships_smo
         self.ignore_embedded_relationships_sro = ignore_embedded_relationships_sro
@@ -596,6 +598,32 @@ class Stix2Arango:
 
         return inserted_object_ids, deprecated_key_ids
 
+    def resolve_embedded_relationships(self, relationships):
+        endpoints = {
+            edge[field] for edge in relationships for field in ("source_ref", "target_ref")
+        }
+        keys = {endpoint: self.object_key_mapping[endpoint]
+                for endpoint in endpoints if endpoint in self.object_key_mapping}
+        query = """
+        FOR doc IN @@collection OPTIONS {indexHint: "s2a_search", forceIndexHint: true}
+            FILTER doc.id IN @references AND doc._is_latest == true
+            SORT doc._record_created, doc._key
+            RETURN [doc.id, doc._id]
+        """
+        for collection in (self.core_collection_vertex, self.core_collection_edge):
+            for batch in utils.chunked(sorted(endpoints - keys.keys()), 5000):
+                keys.update(self.arango.execute_raw_query(
+                    query, bind_vars={"@collection": collection, "references": batch},
+                ))
+        resolved = [
+            edge for edge in relationships
+            if edge["source_ref"] in keys and edge["target_ref"] in keys
+        ]
+        omitted = len(relationships) - len(resolved)
+        if omitted:
+            module_logger.warning("Skipped %d generated relationships with unresolved endpoints", omitted)
+        return resolved, keys
+
     def map_embedded_relationships(self, bundle_objects, inserted_object_ids):
         objects = []
         for obj in tqdm(bundle_objects, desc="upload_embedded_edges"):
@@ -624,6 +652,10 @@ class Stix2Arango:
                     extra_data=self.arangodb_extra_data,
                 )
 
+        edge_keys = self.object_key_mapping
+        if self.require_resolved_embedded_references:
+            objects, edge_keys = self.resolve_embedded_relationships(objects)
+
         module_logger.info(
             f"Inserting embedded relationship into database. Total objects: {len(objects)}"
         )
@@ -634,7 +666,7 @@ class Stix2Arango:
         for chunk in utils.chunked(objects, 20_000):
             with self._upload_transaction():
                 inserted, existing = self.arango.insert_relationships_chunked(
-                    chunk, self.object_key_mapping, self.core_collection_edge
+                    chunk, edge_keys, self.core_collection_edge
                 )
                 inserted_object_ids.extend(inserted)
                 existing_objects.update(existing)
