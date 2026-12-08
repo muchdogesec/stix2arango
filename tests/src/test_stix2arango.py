@@ -153,3 +153,34 @@ def test_atomic_replacement_rolls_back_prior_graph_on_upload_failure(streamed):
     run_replacement()
     assert not vertices.has(original["_key"])
     assert len(new_report_keys()) == 1
+
+
+def test_resolve_embedded_relationships_from_existing_graph():
+    importer = object.__new__(Stix2Arango)
+    importer.core_collection_vertex = "test_vertices"
+    importer.core_collection_edge = "test_edges"
+    importer.object_key_mapping = {"source": "test_vertices/source-key"}
+    importer.arango = MagicMock()
+    importer.arango.execute_raw_query.side_effect = [
+        [("prior-identity", "test_vertices/identity-key")],
+        [("prior-relationship", "test_edges/relation-key")],
+    ]
+    shared_identity = {"source_ref": "source", "target_ref": "prior-identity"}
+    shared_relationship = {"source_ref": "source", "target_ref": "prior-relationship"}
+    missing = {"source_ref": "source", "target_ref": "absent"}
+
+    edges, keys = importer.resolve_embedded_relationships(
+        [shared_identity, shared_relationship, missing],
+    )
+
+    assert edges == [shared_identity, shared_relationship]
+    assert keys == {
+        "source": "test_vertices/source-key",
+        "prior-identity": "test_vertices/identity-key",
+        "prior-relationship": "test_edges/relation-key",
+    }
+    assert importer.object_key_mapping == {"source": "test_vertices/source-key"}
+    assert [call.kwargs["bind_vars"] for call in importer.arango.execute_raw_query.call_args_list] == [
+        {"@collection": "test_vertices", "references": ["absent", "prior-identity", "prior-relationship"]},
+        {"@collection": "test_edges", "references": ["absent", "prior-relationship"]},
+    ]
