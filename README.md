@@ -141,10 +141,6 @@ To populate this data for yourself, check out `utilities/README.md` for import s
 * The STIX 2.1 specification: [STIX 2.1 docs](https://docs.oasis-open.org/cti/stix/v2.1/stix-v2.1.html)
 * [ArangoDB docs](https://docs.arangodb.com/3.11/about-arangodb/)
 
-## Support
-
-[Minimal support provided via the DOGESEC community](https://community.dogesec.com/).
-
 ## License
 
 [Apache 2.0](/LICENSE).
