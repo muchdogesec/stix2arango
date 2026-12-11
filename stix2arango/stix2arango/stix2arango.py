@@ -688,11 +688,13 @@ class Stix2Arango:
             is_default_objects=True,
         )
 
-    def run(self, data=None, *, before_upload=None):
+    def run(self, data=None, *, before_upload=None, after_upload=None):
         """Import a bundle, optionally replacing graph data in the same transaction.
 
-        The callback receives the transaction-bound ArangoDBService. It must
-        write only to the current importer vertex and edge collections.
+        Each supplied callback receives the transaction-bound ArangoDBService.
+        The after-upload callback runs once, after every chunk and before commit.
+        A callback failure aborts the graph transaction. Callback graph writes
+        must use the current importer vertex and edge collections.
         """
         if not data and not self.file:
             raise Exception("file or data must be passed")
@@ -704,7 +706,7 @@ class Stix2Arango:
                 bundle_loader = BundleLoader(
                     self.file, db_path=f"db_loader_tempfiles/mydb_{time.time()}.sqlite"
                 )
-                with self._replacement_transaction(before_upload):
+                with self._replacement_transaction(before_upload, after_upload):
                     for chunk in bundle_loader.chunks:
                         self.run_with_bundle(
                             {
@@ -728,30 +730,35 @@ class Stix2Arango:
                 except Exception as e:
                     raise Exception("Invalid File structure")
 
-        if before_upload is None:
-            self.run_with_bundle(data)
-        else:
+        if after_upload is not None:
+            self.run_with_bundle(data, before_upload=before_upload, after_upload=after_upload)
+        elif before_upload is not None:
             self.run_with_bundle(data, before_upload=before_upload)
+        else:
+            self.run_with_bundle(data)
 
-    def run_with_bundle(self, bundle_dict, *, before_upload=None):
+    def run_with_bundle(self, bundle_dict, *, before_upload=None, after_upload=None):
         if bundle_dict.get("type", None) != "bundle":
             raise Exception("Provided file is not a STIX bundle. Aborted")
 
         all_objects = bundle_dict["objects"]
-        with self._replacement_transaction(before_upload):
+        with self._replacement_transaction(before_upload, after_upload):
             self._upload_bundle_objects(all_objects)
 
     @contextmanager
-    def _replacement_transaction(self, before_upload):
-        if before_upload is None:
+    def _replacement_transaction(self, before_upload, after_upload):
+        if before_upload is None and after_upload is None:
             yield
             return
 
         with self._upload_transaction():
             self._atomic_upload = True
             try:
-                before_upload(self.arango)
+                if before_upload is not None:
+                    before_upload(self.arango)
                 yield
+                if after_upload is not None:
+                    after_upload(self.arango)
             finally:
                 self._atomic_upload = False
 
