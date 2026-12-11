@@ -1,6 +1,11 @@
 import pytest
 from stix2arango import config
-from stix2arango.services.arangodb_service import ArangoDBService, VersionlessArangoDBService
+from stix2arango.services.arangodb_service import (
+    ArangoDBService,
+    VERSION_LOOKUP_COVERING_INDEX,
+    VersionlessArangoDBService,
+    ensure_version_lookup_index,
+)
 from stix2arango.stix2arango.stix2arango import Stix2Arango
 import arango.exceptions
 from unittest.mock import patch, MagicMock
@@ -78,8 +83,9 @@ def test_insert_several_objects(service):
     assert res[0]['_is_latest'] is False
 
 
-def test_update_is_latest_several(service):
-    col_name = 'test_update_latest'
+@pytest.mark.parametrize("covering_index", [False, True])
+def test_update_is_latest_several(service, covering_index):
+    col_name = f"test_update_latest_{int(covering_index)}"
     col = service.create_collection(col_name)
     col.add_index(dict(
         type="persistent", 
@@ -95,11 +101,27 @@ def test_update_is_latest_several(service):
     ]
     service.db.collection(col_name).insert_many(objs)
     
-    deprecated = service.update_is_latest_several(['ind--1'], col_name)
-    
+    if covering_index:
+        col.add_index({"type": "persistent", "name": "by_stix_id", "fields": ["id"]})
+        index = ensure_version_lookup_index(col)
+        assert index["name"] == VERSION_LOOKUP_COVERING_INDEX
+        assert ensure_version_lookup_index(col)["id"] == index["id"]
+
+    with patch.object(service, "execute_raw_query", wraps=service.execute_raw_query) as execute:
+        deprecated = service.update_is_latest_several(['ind--1'], col_name)
+    query = execute.call_args.args[0]
+    plan = service.db.aql.explain(query, bind_vars=execute.call_args.kwargs["bind_vars"])
+    node, = [node for node in plan["nodes"] if node["type"] == "IndexNode"]
+    expected = VERSION_LOOKUP_COVERING_INDEX if covering_index else "s2a_search"
+    assert node["indexes"][0]["name"] == expected
+    assert node["indexCoversProjections"] is covering_index
+
     res = service.execute_raw_query(f"FOR d IN {col_name} SORT d.modified DESC RETURN d")
     assert res[0]['_is_latest'] is True
     assert res[1]['_is_latest'] is False
+    assert res[0]["_taxii"] == {"visible": True, "first": False, "last": True}
+    assert res[1]["_taxii"] == {"visible": True, "first": True, "last": False}
+    assert service.update_is_latest_several(['ind--1'], col_name) == []
     assert deprecated == []
 
 

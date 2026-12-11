@@ -20,6 +20,21 @@ from .. import utils
 from pprint import pprint
 
 module_logger = logging.getLogger("data_ingestion_service")
+VERSION_LOOKUP_COVERING_INDEX = "s2a_search_cover_taxii"
+
+
+def ensure_version_lookup_index(collection: StandardCollection):
+    index = collection.add_index({
+        "type": "persistent",
+        "name": VERSION_LOOKUP_COVERING_INDEX,
+        "fields": ["id", "_record_modified"],
+        "storedValues": ["_key", "_id", "modified", "_is_latest", "_taxii"],
+        "sparse": False,
+        "inBackground": True,
+    })
+    if index["name"] != VERSION_LOOKUP_COVERING_INDEX:
+        raise ValueError("The covering STIX version lookup index was not created")
+    return index
 
 
 class ArangoDBService:
@@ -215,8 +230,12 @@ class ArangoDBService:
 
     def update_is_latest_several(self, object_ids, collection_name):
         # returns newly deprecated _ids
-        query = """
-            FOR doc IN @@collection OPTIONS {indexHint: "s2a_search", forceIndexHint: true}
+        query = f"""
+            FOR doc IN @@collection OPTIONS {{
+                indexHint: ["{VERSION_LOOKUP_COVERING_INDEX}", "s2a_search"],
+                forceIndexHint: true,
+                maxProjections: 8
+            }}
             FILTER doc.id IN @object_ids
             RETURN [doc.id, doc._key, doc.modified, doc._record_modified, doc._is_latest, doc._id, doc._taxii]
         """
