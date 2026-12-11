@@ -125,15 +125,15 @@ def test_atomic_replacement_rolls_back_prior_graph_on_upload_failure(streamed):
     def remove_existing(service):
         service.db.collection(importer.core_collection_vertex).delete(original["_key"])
 
-    def run_replacement():
+    def run_replacement(**callbacks):
         objects = [{"type": "report", "id": "report--new"}]
         if streamed:
             with patch("stix2arango.stix2arango.stix2arango.BundleLoader") as loader:
                 loader.return_value.chunks = [objects, []]
                 loader.return_value.bundle_id = "test-bundle"
-                importer.run(before_upload=remove_existing)
+                importer.run(before_upload=remove_existing, **callbacks)
         else:
-            importer.run(data={"type": "bundle", "objects": objects}, before_upload=remove_existing)
+            importer.run(data={"type": "bundle", "objects": objects}, before_upload=remove_existing, **callbacks)
 
     def new_report_keys():
         return importer.arango.execute_raw_query(
@@ -150,7 +150,23 @@ def test_atomic_replacement_rolls_back_prior_graph_on_upload_failure(streamed):
     assert vertices.has(original["_key"])
     assert not new_report_keys()
 
-    run_replacement()
+    finalized = []
+
+    def fail_after_upload(service):
+        finalized.append(service.db.collection(importer.core_collection_vertex).count())
+        assert not service.db.collection(importer.core_collection_vertex).has(original["_key"])
+        assert len(new_report_keys()) == 1
+        raise RuntimeError("index write interrupted")
+
+    with pytest.raises(RuntimeError, match="index write interrupted"):
+        run_replacement(after_upload=fail_after_upload)
+    assert len(finalized) == 1
+    assert vertices.has(original["_key"])
+    assert not new_report_keys()
+
+    after_upload = MagicMock()
+    run_replacement(after_upload=after_upload)
+    after_upload.assert_called_once_with(importer.arango)
     assert not vertices.has(original["_key"])
     assert len(new_report_keys()) == 1
 
