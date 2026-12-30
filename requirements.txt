@@ -28,7 +28,7 @@ packaging==25.0
     # via python-arango
 pyjwt==2.15.0
     # via python-arango
-python-arango==8.2.0 ; python_version >= "3.8"
+python-arango==8.3.4 ; python_version >= "3.8"
     # via stix2arango (pyproject.toml)
 python-dotenv==1.2.2
     # via stix2arango (pyproject.toml)
